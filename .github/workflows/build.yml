@@ -1,0 +1,282 @@
+name: Build Online Reader APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    env:
+      APP_URL: https://www.toongod.org/
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Generate Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p app/src/main/java/com/onlinereader/app
+          mkdir -p app/src/main/res/values
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "OnlineReader"
+          include(":app")
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+              id 'org.jetbrains.kotlin.android' version '2.0.21' apply false
+          }
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.onlinereader.app'
+              compileSdk 35
+
+              defaultConfig {
+                  applicationId 'com.onlinereader.app'
+                  minSdk 24
+                  targetSdk 35
+                  versionCode 1
+                  versionName '1.0'
+              }
+
+              buildFeatures {
+                  buildConfig true
+              }
+
+              defaultConfig {
+                  buildConfigField "String", "START_URL", "\"${System.getenv('APP_URL')}\""
+              }
+          }
+          EOF
+
+          cat > app/src/main/res/values/styles.xml <<'EOF'
+          <resources>
+              <style name="AppTheme"
+                  parent="@android:style/Theme.Material.Light.NoActionBar">
+                  <item name="android:fontFamily">sans</item>
+                  <item name="android:colorAccent">#7134C9</item>
+                  <item name="android:statusBarColor">#08080C</item>
+                  <item name="android:navigationBarColor">#08080C</item>
+                  <item name="android:windowLightStatusBar">false</item>
+              </style>
+          </resources>
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+              <application
+                  android:theme="@style/AppTheme"
+                  android:label="Online Reader"
+                  android:usesCleartextTraffic="false"
+                  android:hardwareAccelerated="true"
+                  android:allowBackup="false"
+                  android:supportsRtl="true">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/onlinereader/app/MainActivity.kt <<'EOF'
+          package com.onlinereader.app
+
+          import android.app.Activity
+          import android.os.Bundle
+          import android.webkit.*
+          import android.net.Uri
+          import android.content.Intent
+          import android.widget.FrameLayout
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private lateinit var webView: WebView
+              private var allowedHost = ""
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val startUrl = BuildConfig.START_URL
+                  allowedHost = Uri.parse(startUrl).host ?: ""
+
+                  if (!startUrl.startsWith("https://") ||
+                      allowedHost.isBlank()) {
+                      finish()
+                      return
+                  }
+
+                  webView = WebView(this)
+
+                  webView.settings.apply {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      loadsImagesAutomatically = true
+                      useWideViewPort = true
+                      loadWithOverviewMode = true
+                      javaScriptCanOpenWindowsAutomatically = false
+                      setSupportMultipleWindows(false)
+                      allowFileAccess = false
+                      allowContentAccess = false
+                      mixedContentMode =
+                          WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                      safeBrowsingEnabled = true
+                  }
+
+                  CookieManager.getInstance().apply {
+                      setAcceptCookie(true)
+                      setAcceptThirdPartyCookies(webView, false)
+                  }
+
+                  webView.webViewClient = object : WebViewClient() {
+                      override fun shouldOverrideUrlLoading(
+                          view: WebView,
+                          request: WebResourceRequest
+                      ): Boolean {
+                          val uri = request.url
+                          val host = uri.host ?: ""
+
+                          val sameSite =
+                              uri.scheme == "https" &&
+                              (host == allowedHost ||
+                               host.endsWith(".$allowedHost"))
+
+                          if (sameSite) return false
+
+                          if (uri.scheme == "https") {
+                              try {
+                                  startActivity(
+                                      Intent(Intent.ACTION_VIEW, uri)
+                                  )
+                              } catch (_: Exception) {
+                                  Toast.makeText(
+                                      this@MainActivity,
+                                      "Unable to open link",
+                                      Toast.LENGTH_SHORT
+                                  ).show()
+                              }
+                          }
+
+                          return true
+                      }
+
+                      override fun onReceivedError(
+                          view: WebView,
+                          request: WebResourceRequest,
+                          error: WebResourceError
+                      ) {
+                          if (request.isForMainFrame) {
+                              Toast.makeText(
+                                  this@MainActivity,
+                                  "Page loading failed. Check internet.",
+                                  Toast.LENGTH_LONG
+                              ).show()
+                          }
+                      }
+                  }
+
+                  webView.webChromeClient = WebChromeClient()
+
+                  setContentView(
+                      webView,
+                      FrameLayout.LayoutParams(
+                          FrameLayout.LayoutParams.MATCH_PARENT,
+                          FrameLayout.LayoutParams.MATCH_PARENT
+                      )
+                  )
+
+                  if (savedInstanceState == null) {
+                      webView.loadUrl(startUrl)
+                  } else {
+                      webView.restoreState(savedInstanceState)
+                  }
+              }
+
+              override fun onSaveInstanceState(outState: Bundle) {
+                  super.onSaveInstanceState(outState)
+                  webView.saveState(outState)
+              }
+
+              @Deprecated("Deprecated in Android API")
+              override fun onBackPressed() {
+                  if (::webView.isInitialized && webView.canGoBack()) {
+                      webView.goBack()
+                  } else {
+                      super.onBackPressed()
+                  }
+              }
+
+              override fun onDestroy() {
+                  if (::webView.isInitialized) {
+                      webView.stopLoading()
+                      webView.destroy()
+                  }
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle --no-daemon assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: online-reader-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
